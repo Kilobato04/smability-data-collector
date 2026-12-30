@@ -13,6 +13,10 @@ Microservicio core del ecosistema **Smability**. Esta función AWS Lambda es res
 
 - `smability-lambda.js`: Handler principal de la Lambda. Orquesta la descarga de configuración en S3, los fetch a la API y la inserción a BD.
 - `weight-calculator.js`: Módulo de cálculo estadístico y de umbrales IAS.
+- `red-smaa.js`: Red SMAA. Lista de equipos, ubicación por GPS (`fixed_gps`), reglas para dejar un equipo fuera o un gas en blanco, PM de 12 h, CO de 8 h e IAS. No usa `device-config.json`.
+- `norma/`: cortes y promedios de la NOM-172, copia de los archivos del repo `smaa-movil` para que todos den el mismo número.
+- `simula.js`: `node simula.js` dice qué equipos y gases entrarían ahora, sin escribir en la base. En la consola de Lambda, el evento `{"simular": true}` hace lo mismo.
+- `pruebas/`: `npm test`, con datos reales del 27 al 29 de diciembre de 2026.
 - `deploy.sh`: Script bash para empaquetado y despliegue automatizado hacia AWS CloudShell.
 - `package.json`: Definición de dependencias Node.js (`mysql2`, `axios`, `@aws-sdk/client-s3`).
 

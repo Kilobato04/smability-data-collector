@@ -5,6 +5,8 @@
  * This file is part of the main Lambda function deployment package.
  */
 
+const IAS = require('./norma/ias.js'), NOM = require('./norma/smaa-ias.js');
+
 // Configuration constants for weighted calculations
 const CALCULATION_CONFIG = {
   pm25: {
@@ -636,13 +638,8 @@ function calculateParticleWeightedValue(readings, config) {
     // ===== VALIDATION LOGIC END =====
     
     // Check if we have data in the last 3 monitored hours
-    let hasRecentData = false;
-    for (let i = 0; i < Math.min(3, validatedReadings.length); i++) {
-      if (validatedReadings[i]?.avg_value !== null && validatedReadings[i]?.avg_value !== undefined) {
-        hasRecentData = true;
-        break;
-      }
-    }
+    // NOM-172, 5.2.5.3: datos en al menos 2 de las 3 horas más recientes
+    const hasRecentData = validatedReadings.slice(0, 3).filter(r => r.avg_value !== null && r.avg_value !== undefined).length >= 2;
     
     if (!hasRecentData) {
       console.log(`No data available for the last 3 monitored hours of ${paramName}, returning null`);
@@ -674,11 +671,8 @@ function calculateParticleWeightedValue(readings, config) {
     // Get factorA from config
     const factorA = config.factorA;
     
-    // Calculate Wexp12 (sum of W1^i from i=0 to 11)
+    // Wexp12 solo suma las horas con dato; si no, cada hora faltante contaría como cero
     let wexp12 = 0;
-    for (let i = 0; i <= 11; i++) {
-      wexp12 += Math.pow(w1, i);
-    }
     
     // Calculate the weighted sum using W1
     let weightedSum = 0;
@@ -695,6 +689,7 @@ function calculateParticleWeightedValue(readings, config) {
       
       const weight = Math.pow(w1, i);
       weightedSum += weight * recentValues[i];
+      wexp12 += weight;
     }
     
     // Calculate final weighted value
@@ -815,193 +810,18 @@ async function storeWeightedValue(connection, stationId, parameter, date, hour, 
  * @returns {Object|null} Recalculated IAS information or null if not possible
  */
 async function recalculateIASWithValidParameters(connection, stationId, date, hour, parameters, validationResults) {
-  try {
-    console.log(`Recalculating IAS for station ${stationId} using valid parameters`);
-    console.log(`Available parameters:`, parameters);
-    console.log(`Validation results:`, validationResults);
-    
-    // Define IAS breakpoints and associated categories for each pollutant
-    const iasBreakpoints = {
-      o3: [
-        { min: 0, max: 58, iasMin: 0, iasMax: 50, category: 'Buena', risk_level: 'Bajo', color_name: 'Verde' },
-        { min: 59, max: 90, iasMin: 51, iasMax: 100, category: 'Regular', risk_level: 'Moderado', color_name: 'Amarillo' },
-        { min: 91, max: 135, iasMin: 101, iasMax: 150, category: 'Mala', risk_level: 'Alto', color_name: 'Naranja' },
-        { min: 136, max: 175, iasMin: 151, iasMax: 200, category: 'Muy Mala', risk_level: 'Muy Alto', color_name: 'Rojo' },
-        { min: 176, max: 404, iasMin: 201, iasMax: 300, category: 'Extremadamente Mala', risk_level: 'Extremadamente Alto', color_name: 'Púrpura' },
-        { min: 405, max: 604, iasMin: 301, iasMax: 500, category: 'Peligrosa', risk_level: 'Peligroso', color_name: 'Marrón' }
-      ],
-      co: [
-        { min: 0, max: 5000, iasMin: 0, iasMax: 50, category: 'Buena', risk_level: 'Bajo', color_name: 'Verde' },
-        { min: 5001, max: 9000, iasMin: 51, iasMax: 100, category: 'Regular', risk_level: 'Moderado', color_name: 'Amarillo' },
-        { min: 9001, max: 12000, iasMin: 101, iasMax: 150, category: 'Mala', risk_level: 'Alto', color_name: 'Naranja' },
-        { min: 12001, max: 16000, iasMin: 151, iasMax: 200, category: 'Muy Mala', risk_level: 'Muy Alto', color_name: 'Rojo' },
-        { min: 16001, max: 20000, iasMin: 201, iasMax: 300, category: 'Extremadamente Mala', risk_level: 'Extremadamente Alto', color_name: 'Púrpura' },
-        { min: 20001, max: 30000, iasMin: 301, iasMax: 500, category: 'Peligrosa', risk_level: 'Peligroso', color_name: 'Marrón' }
-      ],
-      no2: [
-        { min: 0, max: 53, iasMin: 0, iasMax: 50, category: 'Buena', risk_level: 'Bajo', color_name: 'Verde' },
-        { min: 54, max: 106, iasMin: 51, iasMax: 100, category: 'Regular', risk_level: 'Moderado', color_name: 'Amarillo' },
-        { min: 107, max: 160, iasMin: 101, iasMax: 150, category: 'Mala', risk_level: 'Alto', color_name: 'Naranja' },
-        { min: 161, max: 213, iasMin: 151, iasMax: 200, category: 'Muy Mala', risk_level: 'Muy Alto', color_name: 'Rojo' },
-        { min: 214, max: 400, iasMin: 201, iasMax: 300, category: 'Extremadamente Mala', risk_level: 'Extremadamente Alto', color_name: 'Púrpura' },
-        { min: 401, max: 600, iasMin: 301, iasMax: 500, category: 'Peligrosa', risk_level: 'Peligroso', color_name: 'Marrón' }
-      ],
-      so2: [
-        { min: 0, max: 35, iasMin: 0, iasMax: 50, category: 'Buena', risk_level: 'Bajo', color_name: 'Verde' },
-        { min: 36, max: 75, iasMin: 51, iasMax: 100, category: 'Regular', risk_level: 'Moderado', color_name: 'Amarillo' },
-        { min: 76, max: 185, iasMin: 101, iasMax: 150, category: 'Mala', risk_level: 'Alto', color_name: 'Naranja' },
-        { min: 186, max: 304, iasMin: 151, iasMax: 200, category: 'Muy Mala', risk_level: 'Muy Alto', color_name: 'Rojo' },
-        { min: 305, max: 604, iasMin: 201, iasMax: 300, category: 'Extremadamente Mala', risk_level: 'Extremadamente Alto', color_name: 'Púrpura' },
-        { min: 605, max: 1004, iasMin: 301, iasMax: 500, category: 'Peligrosa', risk_level: 'Peligroso', color_name: 'Marrón' }
-      ],
-      pm25: [
-        { min: 0, max: 15, iasMin: 0, iasMax: 50, category: 'Buena', risk_level: 'Bajo', color_name: 'Verde' },
-        { min: 16, max: 33, iasMin: 51, iasMax: 100, category: 'Regular', risk_level: 'Moderado', color_name: 'Amarillo' },
-        { min: 34, max: 79, iasMin: 101, iasMax: 150, category: 'Mala', risk_level: 'Alto', color_name: 'Naranja' },
-        { min: 80, max: 130, iasMin: 151, iasMax: 200, category: 'Muy Mala', risk_level: 'Muy Alto', color_name: 'Rojo' },
-        { min: 131, max: 250, iasMin: 201, iasMax: 300, category: 'Extremadamente Mala', risk_level: 'Extremadamente Alto', color_name: 'Púrpura' },
-        { min: 251, max: 350, iasMin: 301, iasMax: 500, category: 'Peligrosa', risk_level: 'Peligroso', color_name: 'Marrón' }
-      ],
-      pm10: [
-        { min: 0, max: 15, iasMin: 0, iasMax: 50, category: 'Buena', risk_level: 'Bajo', color_name: 'Verde' },
-        { min: 16, max: 33, iasMin: 51, iasMax: 100, category: 'Regular', risk_level: 'Moderado', color_name: 'Amarillo' },
-        { min: 34, max: 79, iasMin: 101, iasMax: 150, category: 'Mala', risk_level: 'Alto', color_name: 'Naranja' },
-        { min: 80, max: 130, iasMin: 151, iasMax: 200, category: 'Muy Mala', risk_level: 'Muy Alto', color_name: 'Rojo' },
-        { min: 131, max: 250, iasMin: 201, iasMax: 300, category: 'Extremadamente Mala', risk_level: 'Extremadamente Alto', color_name: 'Púrpura' },
-        { min: 251, max: 350, iasMin: 301, iasMax: 500, category: 'Peligrosa', risk_level: 'Peligroso', color_name: 'Marrón' }
-      ]
-    };
-    
-    // Calculate IAS for each valid parameter
-    const validParameters = [];
-    
-    // Check Ozone
-    if (parameters.o3 !== undefined && parameters.o3 !== null) {
-      const ozoneValue = parseFloat(parameters.o3);
-      const ozoneIAS = calculateIASForParameter(ozoneValue, 'o3', iasBreakpoints.o3);
-      if (ozoneIAS) {
-        validParameters.push({
-          pollutant: 'o3',
-          value: ozoneValue,
-          iasValue: ozoneIAS.iasValue,
-          category: ozoneIAS.category,
-          risk_level: ozoneIAS.risk_level,
-          color_name: ozoneIAS.color_name
-        });
-      }
-    }
-    
-    // Check CO
-    if (parameters.co !== undefined && parameters.co !== null) {
-      const coValue = parseFloat(parameters.co);
-      const coIAS = calculateIASForParameter(coValue, 'co', iasBreakpoints.co);
-      if (coIAS) {
-        validParameters.push({
-          pollutant: 'co',
-          value: coValue,
-          iasValue: coIAS.iasValue,
-          category: coIAS.category,
-          risk_level: coIAS.risk_level,
-          color_name: coIAS.color_name
-        });
-      }
-    }
-    
-    // Check NO2
-    if (parameters.no2 !== undefined && parameters.no2 !== null) {
-      const no2Value = parseFloat(parameters.no2);
-      const no2IAS = calculateIASForParameter(no2Value, 'no2', iasBreakpoints.no2);
-      if (no2IAS) {
-        validParameters.push({
-          pollutant: 'no2',
-          value: no2Value,
-          iasValue: no2IAS.iasValue,
-          category: no2IAS.category,
-          risk_level: no2IAS.risk_level,
-          color_name: no2IAS.color_name
-        });
-      }
-    }
-    
-    // Check SO2
-    if (parameters.so2 !== undefined && parameters.so2 !== null) {
-      const so2Value = parseFloat(parameters.so2);
-      const so2IAS = calculateIASForParameter(so2Value, 'so2', iasBreakpoints.so2);
-      if (so2IAS) {
-        validParameters.push({
-          pollutant: 'so2',
-          value: so2Value,
-          iasValue: so2IAS.iasValue,
-          category: so2IAS.category,
-          risk_level: so2IAS.risk_level,
-          color_name: so2IAS.color_name
-        });
-      }
-    }
-    
-    // If we have valid parameters, find the one with the highest IAS value
-    if (validParameters.length > 0) {
-      // Sort by IAS value, highest first
-      validParameters.sort((a, b) => b.iasValue - a.iasValue);
-      
-      // Return the highest IAS value
-      return validParameters[0];
-    }
-    
-    // If no valid parameters, return null
-    console.log(`No valid parameters found for IAS calculation for station ${stationId}`);
-    return null;
-  } catch (error) {
-    console.error(`Error in recalculateIASWithValidParameters for station ${stationId}:`, error);
-    return null;
+  // Mismos cortes que los visores (norma/smaa-ias.js). PM en µg/m³; O3, NO2 y SO2 en ppb; CO en ppm, como están en la base.
+  const L = [];
+  for (const k of ['pm25', 'pm10', 'o3', 'no2', 'co', 'so2']) {
+    const v = parameters[k]; if (v === null || v === undefined || !Number.isFinite(Number(v)) || validationResults?.[k]) continue;
+    const p = NOM.iasFor(k, ['o3', 'no2', 'so2'].includes(k) ? Number(v) / 1000 : Number(v)); if (!p) continue;
+    const [category, risk_level, color_name] = CATEGORIAS[p.level - 1];
+    L.push({ pollutant: k, value: Number(v), iasValue: IAS.numero(p) ?? 201, level: p.level, category, risk_level, color_name });
   }
+  if (!L.length) { console.log(`No valid parameters found for IAS calculation for station ${stationId}`); return null; }
+  return L.sort((x, y) => y.level - x.level || y.iasValue - x.iasValue)[0];
 }
-
-/**
- * Calculate IAS value for a specific pollutant
- * 
- * @param {Number} value - Pollutant value
- * @param {String} pollutant - Pollutant ID
- * @param {Array} breakpoints - IAS breakpoints for this pollutant
- * @returns {Object|null} IAS calculation result or null if not possible
- */
-function calculateIASForParameter(value, pollutant, breakpoints) {
-  try {
-    // Find the appropriate breakpoint range
-    for (const range of breakpoints) {
-      if (value >= range.min && value <= range.max) {
-        // Linear interpolation
-        const iasValue = Math.round(
-          range.iasMin + 
-          ((value - range.min) * (range.iasMax - range.iasMin)) / 
-          (range.max - range.min)
-        );
-        
-        return {
-          iasValue,
-          category: range.category,
-          risk_level: range.risk_level,
-          color_name: range.color_name
-        };
-      }
-    }
-    
-    // If value is greater than the maximum defined range
-    if (value > breakpoints[breakpoints.length-1].max) {
-      return {
-        iasValue: breakpoints[breakpoints.length-1].iasMax,
-        category: breakpoints[breakpoints.length-1].category,
-        risk_level: breakpoints[breakpoints.length-1].risk_level,
-        color_name: breakpoints[breakpoints.length-1].color_name
-      };
-    }
-    
-    return null;
-  } catch (error) {
-    console.error(`Error calculating IAS for ${pollutant} with value ${value}:`, error);
-    return null;
-  }
-}
+const CATEGORIAS = [['Buena', 'Bajo', 'Verde'], ['Regular', 'Moderado', 'Amarillo'], ['Mala', 'Alto', 'Naranja'], ['Muy Mala', 'Muy Alto', 'Rojo'], ['Extremadamente Mala', 'Extremadamente Alto', 'Púrpura']];
 
 /**
  * Get the weighted field name for a parameter
