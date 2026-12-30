@@ -85,6 +85,10 @@ test('IAS: PM10 con su propia tabla, sin huecos y con PM incluidas', () => {
   const a = f('pm10', 21.605 / .714); assert.strictEqual(a.categoria, 'Buena'); assert.ok(a.n >= 23 && a.n <= 25);
   assert.ok(f('o3', 58.5).n > 50); assert.strictEqual(f('co', 10000).categoria, 'Mala');
 });
+test('la segunda categoría se llama Aceptable, como en la norma y en la red oficial', async () => {
+  const O = copia(); for (const r of O.smaa.SMAA_004.h) r.pm25_avg = 30;          // 30 × 0.694 = 20.8
+  assert.strictEqual((await corre(O)).i.equipos.SMAA_004.ultima.ias.categoria, 'Aceptable');
+});
 test('equipos nuevos en CDMX entran solos, sin tope ni altas a mano', async () => {
   const O = copia(), nuevos = ['SMAA_020', 'SMAA_030', 'SMAA_101', ...Array.from({ length: 60 }, (_, i) => 'SMAA_' + (200 + i))];
   nuevos.forEach((id, i) => { O.devices.push(id); O.smaa[id] = JSON.parse(JSON.stringify(O.smaa.SMAA_004)); O.smaa[id].latest.fixed_gps = `${19.25 + i * .008},-99.1${i % 10}`; });
