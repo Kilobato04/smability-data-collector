@@ -1,13 +1,12 @@
 {
   "name": "smability-data-collector",
   "version": "1.0.0",
-  "description": "Lambda colectora de datos para sensores Smability y cálculo de IAS",
+  "description": "Lambda que guarda la red SMAA en la base de la API de aire",
   "main": "smability-lambda.js",
   "scripts": {
     "test": "node --test pruebas/*.test.js"
   },
   "dependencies": {
-    "@aws-sdk/client-s3": "^3.0.0",
     "axios": "^1.0.0",
     "mysql2": "^3.0.0"
   }

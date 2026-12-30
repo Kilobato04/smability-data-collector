@@ -1,11 +1,11 @@
 const test = require('node:test'), assert = require('node:assert');
-const R = require('../red-smaa.js'), W = require('../weight-calculator.js'), IAS = require('../norma/ias.js');
+const R = require('../red-smaa.js'), IAS = require('../norma/ias.js');
 const D = require('./datos/29-dic.json');   // 72 h reales de los equipos y 36 h de la red oficial; coordenadas redondeadas
 console.log = console.warn = console.error = () => {};
 
 const copia = () => JSON.parse(JSON.stringify(D));
 const pide = O => async a => { const id = (a.match(/deviceID=(\w+)/) || [])[1];
-  return a.startsWith('devices') ? { devices: O.devices.map(deviceID => ({ deviceID })) } : a.startsWith('latest') ? { data: O.smaa[id].latest } : { data: O.smaa[id].h }; };
+  return a.startsWith('devices') ? { devices: O.devices.map(deviceID => ({ deviceID, last_seen_seconds: O.smaa[deviceID].latest.last_seen_seconds })) } : a.startsWith('latest') ? { data: O.smaa[id].latest } : { data: O.smaa[id].h }; };
 const COLS = { stations: 'station_id station_name city placement latitude longitude monitor_type token active', readings: 'value raw_value status local_hour', weighted_readings: 'hourly_value weighted_value avg_8hr_value',
   air_quality_index: 'pm25_value pm10_value o3_value no2_value co_value co_8hr_value ias_numeric_value dominant_pollutant dominant_value category risk_level color_name' };
 function base(O, { estaciones = [{ station_id: 'SMAA_004', placement: 'outdoor', active: 1 }, { station_id: 'SMAA_007', placement: 'outdoor', active: 1 }], sinVacios } = {}) {
@@ -80,10 +80,42 @@ test('simular no escribe; apagado a mano se respeta; base sin preparar no guarda
   await assert.rejects(corre(copia(), { sinVacios: 'readings.value' }, false), /readings.value no acepta vacíos/);
 });
 test('sin red oficial sigue funcionando', async () => { const O = copia(); O.oficiales = []; const { i } = await corre(O); assert.strictEqual(i.oficiales, 0); assert.ok(i.equipos.SMAA_004.publica); });
-test('IAS: PM10 con su propia tabla, sin huecos y con PM incluidas', async () => {
-  const f = p => W.recalculateIASWithValidParameters(null, 'X', '', 0, p, {});
-  const a = await f({ pm10: 21.605, o3: 25 }); assert.strictEqual(a.pollutant, 'pm10'); assert.strictEqual(a.iasValue, 24); assert.strictEqual(a.category, 'Buena');
-  assert.ok((await f({ o3: 58.5 })).iasValue > 50); assert.strictEqual((await f({ co: 10 })).category, 'Mala'); assert.strictEqual(await f({ o3: null }), null);
+test('IAS: PM10 con su propia tabla, sin huecos y con PM incluidas', () => {
+  const f = (k, v) => IAS.indice((q, h) => q === k ? v : null, [k], 100);
+  const a = f('pm10', 21.605 / .714); assert.strictEqual(a.categoria, 'Buena'); assert.ok(a.n >= 23 && a.n <= 25);
+  assert.ok(f('o3', 58.5).n > 50); assert.strictEqual(f('co', 10000).categoria, 'Mala');
+});
+test('equipos nuevos en CDMX entran solos, sin tope ni altas a mano', async () => {
+  const O = copia(), nuevos = ['SMAA_020', 'SMAA_030', 'SMAA_101', ...Array.from({ length: 60 }, (_, i) => 'SMAA_' + (200 + i))];
+  nuevos.forEach((id, i) => { O.devices.push(id); O.smaa[id] = JSON.parse(JSON.stringify(O.smaa.SMAA_004)); O.smaa[id].latest.fixed_gps = `${19.25 + i * .008},-99.1${i % 10}`; });
+  O.smaa.SMAA_030.latest.fixed_gps = '4.6,-74.1';                                // Bogotá
+  const { i, c } = await corre(O, {}, false);
+  for (const id of nuevos.filter(x => x !== 'SMAA_030')) assert.ok(i.equipos[id].publica && i.equipos[id].nuevo, id + ' ' + i.equipos[id].razon);
+  assert.strictEqual(i.equipos.SMAA_030.razon, 'fuera del área del modelo');
+  assert.deepStrictEqual(c.escrito.find(([s, v]) => /INTO stations/.test(s) && v[0] === 'SMAA_020')[1], ['SMAA_020', 'Smability Station 020', 'Mexico City', 19.25, -99.1]);
+  assert.ok(c.escrito.some(([s, v]) => /INTO air_quality_index/.test(s) && v[0] === 'SMAA_101'));
+});
+test('un equipo en interiores con huecos sigue fuera', async () => {
+  for (const n of [9, 14]) { const O = copia(); O.smaa.SMAA_010.h.slice(-n).forEach((r, j) => { if (j % 4) r.data_completeness = 20; }); assert.ok(!(await corre(O)).i.equipos.SMAA_010.publica, n + ' horas'); }
+});
+test('si un equipo falla al leerse, los demás se guardan', async () => {
+  const O = copia(), p = pide(O), c = base(O), i = await R.sincroniza(c, { ahora: O.ahora, pide: a => a.includes('latest&deviceID=SMAA_004') ? Promise.reject(new Error('500')) : p(a) });
+  assert.match(i.equipos.SMAA_004.razon, /error de la API/); assert.ok(i.equipos.SMAA_007.publica);
+});
+test('la función: guarda con cualquier evento, simular no escribe y un fallo responde 500', async () => {
+  const M = require('module'), carga = M._load; let c = base(D), cae = false;
+  M._load = function (r, ...a) {
+    if (r === 'mysql2/promise') return { createConnection: async () => { if (cae) throw new Error('sin base'); return Object.assign(c, { end: async () => {} }); } };
+    if (r === 'axios') return { get: async u => ({ data: await pide(D)(u.split('?action=')[1]) }) };
+    return carga.call(this, r, ...a);
+  };
+  const reloj = Date.now; Date.now = () => D.ahora;
+  try {
+    const { handler } = require('../smability-lambda.js');
+    for (const e of [{ useBioBox: true, useLocalTimezone: true }, { halfHourProcessing: true }, {}, undefined]) { c = base(D); assert.strictEqual((await handler(e)).statusCode, 200); assert.ok(c.escrito.length > 500); }
+    c = base(D); await handler({ simular: true }); assert.strictEqual(c.escrito.length, 0);
+    cae = true; assert.strictEqual((await handler({})).statusCode, 500);
+  } finally { M._load = carga; Date.now = reloj; }
 });
 test('hora 24 y cambio de día', () => {
   assert.deepStrictEqual(R.aLocal(R.deLocal('2026-12-28', 24)), { fecha: '2026-12-29', hora: 0 });

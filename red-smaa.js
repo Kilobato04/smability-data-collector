@@ -1,4 +1,5 @@
-// Red SMAA: la API de los equipos dice cuáles existen, dónde están (fixed_gps) y qué midieron. device-config.json no participa.
+// Red SMAA: la API de los equipos dice cuáles existen, dónde están (fixed_gps) y qué midieron. No hay listas ni altas a mano:
+// un equipo nuevo entra solo en cuanto cumple las reglas.
 // Todo se recalcula en cada corrida y para cada hora con sus 24 horas previas: un gas descartado vuelve solo al calibrarse.
 const IAS = require('./norma/ias.js');
 
@@ -9,7 +10,7 @@ const VECES = 3;            // la mediana del día contra la de las oficiales ce
 const HORAS = 24;           // horas que se revisan, y horas que se guardan en cada corrida
 const MINIMO = 12;          // horas con datos para poder juzgar
 const COMPLETA = 75;        // % de lecturas para que una hora cuente
-const CERRADO = .7;         // un equipo en interiores varía menos del 70 % que los demás, en temperatura y en humedad
+const CERRADO = .65;        // un equipo en interiores varía menos del 65 % que los demás, juntando temperatura y humedad (media geométrica)
 const CERCANAS = 3;
 const ES_SMAA = /^SMAA_\d+$/;
 const CAMPO = { pm25: 'pm25_avg', pm10: 'pm10_avg', o3: 'o3_avg', no2: 'no2_avg', co: 'co_avg', tmp: 'temperature_avg', rh: 'humidity_avg' };
@@ -18,7 +19,6 @@ const NIVEL = [null, ['Buena', 'Bajo', 'Verde'], ['Regular', 'Moderado', 'Amaril
 
 const hay = v => v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v));
 const mediana = a => { const s = a.filter(hay).map(Number).sort((x, y) => x - y), m = s.length >> 1; return s.length ? (s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2) : null; };
-const rango = a => { const v = a.filter(hay).map(Number); return v.length < 18 ? null : Math.max(...v) - Math.min(...v); };
 
 // Las horas se numeran por su cierre, en segundos UTC / 3600. CDMX es UTC-6 todo el año. La hora 24 es la 0 del día siguiente.
 const aLocal = h => { const d = new Date((h - 6) * 3600000); return { fecha: d.toISOString().slice(0, 10), hora: d.getUTCHours() }; };
@@ -43,23 +43,27 @@ function porHora(filas) {
 }
 const serie = (horas, k, h, n = HORAS) => Array.from({ length: n }, (_, i) => horas[h - n + 1 + i]?.[k] ?? null);
 
-// Marca los equipos en interiores comparándolos entre sí; hacen falta otros dos. Devuelve null si no se puede saber.
+// Marca los equipos en interiores comparándolos entre sí, solo en las horas en que cada uno tiene datos: un equipo con huecos no
+// parece quieto por eso. Hacen falta otros dos; sin ellos, o con menos de 12 horas, el equipo no aparece en la respuesta.
+// Con 29 días hasta el 30-dic-2026: SMAA_010, que está en interiores, quedó entre 0.20 y 0.60; 004, 007 y 009, de 0.75 para arriba.
 function interiores(equipos, h) {
-  const v = equipos.map(e => ({ id: e.id, r: ['tmp', 'rh'].map(k => rango(serie(e.horas, k, h))) })).filter(e => e.r.every(x => x !== null));
-  return Object.fromEntries(v.map(e => {
-    const otros = v.filter(q => q !== e); if (otros.length < 2) return [e.id, null];
-    const ref = [0, 1].map(i => mediana(otros.map(q => q.r[i])));
-    return [e.id, ref.every((r, i) => r > 0 && e.r[i] / r < CERRADO)];
-  }));
+  const salida = {}, rango = (e, k, H) => { const v = H.map(t => e.horas[t]?.[k]).filter(hay); return v.length < Math.max(MINIMO, H.length * .75) ? null : Math.max(...v) - Math.min(...v); };
+  for (const e of equipos) {
+    const H = Array.from({ length: HORAS }, (_, i) => h - i).filter(t => hay(e.horas[t]?.tmp) && hay(e.horas[t]?.rh)); if (H.length < MINIMO) continue;
+    const otros = equipos.filter(q => q !== e).map(q => ['tmp', 'rh'].map(k => rango(q, k, H))).filter(r => r.every(x => x !== null)); if (otros.length < 2) continue;
+    const [t, r] = ['tmp', 'rh'].map((k, i) => { const m = mediana(otros.map(o => o[i])); return m > 0 ? rango(e, k, H) / m : 1; });
+    salida[e.id] = Math.sqrt(t * r) < CERRADO;
+  }
+  return salida;
 }
 
 // Equipo válido: null si pasa, o el motivo por el que queda fuera.
 function motivoEquipo({ lugar, interior, segundos, conDatos, movil }) {
+  if (!(segundos <= 3600)) return 'sin señal';
   if (!lugar) return 'sin ubicación';
   if (!dentro(lugar)) return 'fuera del área del modelo';
   if (movil) return 'en modo móvil';                                             // de recorrido: su posición fija no es donde mide
   if (interior) return 'en interiores';
-  if (!(segundos <= 3600)) return 'sin señal';
   if (conDatos < MINIMO) return 'pocas horas con datos';
   return null;
 }
@@ -108,13 +112,18 @@ function calcula(equipo, oficiales, cierre) {
 
 // ---------- Lectura ----------
 async function leeEquipos(pide) {
-  const lista = ((await pide('devices')).devices || []).map(d => d.deviceID).filter(id => ES_SMAA.test(id)), salida = [];
-  for (const id of lista) try {                                                  // de uno en uno: muchas peticiones juntas dan error 500
-    const u = (await pide('latest&deviceID=' + id)).data || {}, lugar = ubicacion(u.fixed_gps);
-    const e = { id, lugar, segundos: u.last_seen_seconds, movil: Number(u.mode) === 1, horas: {} };
-    if (lugar && dentro(lugar) && e.segundos <= 3600) e.horas = porHora((await pide(`hourly_history&deviceID=${id}&days=3`)).data);
-    salida.push(e);
-  } catch (error) { salida.push({ id, error: error.message, horas: {} }); }
+  const lista = ((await pide('devices')).devices || []).filter(d => ES_SMAA.test(d.deviceID)), salida = [];
+  const lee = async d => {
+    const e = { id: d.deviceID, segundos: d.last_seen_seconds, horas: {} };
+    if (e.segundos > 3600) return e;                                             // apagado: no hace falta preguntar más
+    try {
+      const u = (await pide('latest&deviceID=' + e.id)).data || {};
+      Object.assign(e, { lugar: ubicacion(u.fixed_gps), segundos: u.last_seen_seconds, movil: Number(u.mode) === 1 });
+      if (e.lugar && dentro(e.lugar)) e.horas = porHora((await pide(`hourly_history&deviceID=${e.id}&days=3`)).data);
+    } catch (error) { e.error = error.message; }
+    return e;
+  };
+  for (let i = 0; i < lista.length; i += 4) salida.push(...await Promise.all(lista.slice(i, i + 4).map(lee)));   // de 4 en 4: muchas juntas dan error 500
   return salida;
 }
 
@@ -139,6 +148,14 @@ async function leeOficiales(connection, cierre) {
 const enBase = (k, v) => v === null ? null : k === 'co' ? v / 1000 : v;
 const CIUDAD = 'Mexico City';
 
+// Copia el ozono de la hora de weighted_readings a air_quality_index en las estaciones oficiales. Lo hacía el código anterior y no se ve
+// desde aquí si la función del SIMAT ya lo escribe; se puede quitar cuando se revise esa función.
+const ozonoOficial = (connection, cierre) => { const { fecha, hora } = aLocal(cierre); return connection.execute(`
+  UPDATE air_quality_index a JOIN weighted_readings w ON w.station_id = a.station_id AND w.reading_date = a.reading_date AND w.reading_hour = a.reading_hour
+  SET a.o3_value = w.hourly_value
+  WHERE w.parameter_id = 'o3' AND w.hourly_value IS NOT NULL AND a.station_id NOT LIKE 'SMAA%' AND a.reading_date = ? AND a.reading_hour = ?`, [fecha, hora]); };
+
+// Un equipo nuevo se da de alta aquí, con los mismos datos que tienen 004 y 007 en `stations`.
 async function guarda(connection, e, estacion, r) {
   await connection.beginTransaction();
   try {
@@ -180,14 +197,16 @@ const PIDE = {
   air_quality_index: ['pm25_value?', 'pm10_value?', 'o3_value?', 'no2_value?', 'co_value?', 'co_8hr_value?', 'ias_numeric_value', 'dominant_pollutant', 'dominant_value', 'category', 'risk_level', 'color_name']
 };
 async function revisaBase(connection) {
-  const [filas] = await connection.execute(`SELECT TABLE_NAME AS t, COLUMN_NAME AS c, IS_NULLABLE AS n, COLUMN_TYPE AS tipo FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('stations', 'readings', 'weighted_readings', 'air_quality_index')`);
+  const [filas] = await connection.execute(`SELECT TABLE_NAME AS t, COLUMN_NAME AS c, IS_NULLABLE AS n, COLUMN_TYPE AS tipo, COLUMN_DEFAULT AS d FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('stations', 'readings', 'weighted_readings', 'air_quality_index')`);
   const C = Object.fromEntries(filas.map(f => [f.t + '.' + f.c, f])), falta = [];
   for (const [t, cols] of Object.entries(PIDE)) for (const x of cols) {
     const c = t + '.' + x.replace('?', ''), f = C[c];
     if (!f) falta.push(c + ' no existe'); else if (x.endsWith('?') && f.n !== 'YES') falta.push(c + ' no acepta vacíos');
   }
   const e = C['readings.status']; if (e && /^enum/i.test(String(e.tipo)) && !/'invalid'/i.test(String(e.tipo))) falta.push("readings.status no acepta 'Invalid'");
-  return falta;
+  // Columnas obligatorias que el alta de un equipo nuevo no llena. Solo avisa: los equipos ya dados de alta siguen.
+  const alta = filas.filter(f => f.t === 'stations' && f.n === 'NO' && f.d === null && !PIDE.stations.includes(f.c)).map(f => f.c);
+  return { falta, alta };
 }
 
 // Una corrida. `pide` recibe 'latest&deviceID=...' y da el JSON. Con `simular` no escribe nada y solo informa.
@@ -195,16 +214,18 @@ async function sincroniza(connection, { pide, ahora = Date.now(), simular = fals
   const cierre = Math.floor(ahora / 3600000), equipos = await leeEquipos(pide);
   if (!equipos.some(e => !e.error)) throw new Error('La API SMAA no entregó equipos');
   // Hora por hora, para que lo medido en interiores tampoco cuente en los promedios cuando el equipo sale a la calle.
-  const enArea = equipos.filter(e => e.lugar && dentro(e.lugar)), adentro = interiores(enArea, cierre);
+  // Si en la última hora no se puede saber, vale lo último que se supo.
+  const enArea = equipos.filter(e => e.lugar && dentro(e.lugar)), adentro = {};
   for (const e of enArea) e.cerrado = new Set();
-  for (let h = cierre - HORAS - 12; h <= cierre; h++) for (const [id, si] of Object.entries(interiores(enArea, h))) if (si) enArea.find(e => e.id === id).cerrado.add(h);
+  for (let h = cierre - HORAS - 12; h <= cierre; h++) for (const [id, si] of Object.entries(interiores(enArea, h))) { adentro[id] = si; if (si) enArea.find(e => e.id === id).cerrado.add(h); }
   let oficiales = [], aviso = null;
   try { oficiales = await leeOficiales(connection, cierre); } catch (error) { aviso = error.message; }
   if (!oficiales.length) console.warn('Sin horas de la red oficial: no se puede revisar si un gas está fuera de rango.', aviso || '');
   const [filas] = await connection.execute(`SELECT station_id, placement, active FROM stations WHERE station_id LIKE 'SMAA%'`);
   const base = Object.fromEntries(filas.map(f => [f.station_id, f])), informe = { cierre: aLocal(cierre), simular, oficiales: oficiales.length, equipos: {} };
-  informe.base = await revisaBase(connection);
+  const { falta, alta } = await revisaBase(connection); informe.base = falta; if (alta.length) informe.altaIncompleta = alta;
   if (informe.base.length && !simular) { console.error('La base no tiene lo necesario; no se guarda nada:', informe.base.join('; ')); throw new Error('Base sin preparar: ' + informe.base.join('; ')); }
+  if (!simular) await ozonoOficial(connection, cierre).catch(error => console.error('No se copió el ozono oficial', error));
   for (const e of equipos) {
     const est = base[e.id], apagado = est && est.active !== null && Number(est.active) === 0;
     const razon = e.error ? 'error de la API: ' + e.error : apagado ? 'apagado en la tabla stations' : motivoEquipo({
