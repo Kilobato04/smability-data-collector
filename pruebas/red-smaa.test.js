@@ -1,0 +1,79 @@
+const test = require('node:test'), assert = require('node:assert');
+const R = require('../red-smaa.js'), W = require('../weight-calculator.js'), IAS = require('../norma/ias.js');
+const D = require('./datos/29-dic.json');   // 72 h reales de los equipos y 36 h de la red oficial; coordenadas redondeadas
+console.log = console.warn = console.error = () => {};
+
+const copia = () => JSON.parse(JSON.stringify(D));
+const pide = O => async a => { const id = (a.match(/deviceID=(\w+)/) || [])[1];
+  return a.startsWith('devices') ? { devices: O.devices.map(deviceID => ({ deviceID })) } : a.startsWith('latest') ? { data: O.smaa[id].latest } : { data: O.smaa[id].h }; };
+const COLS = { stations: 'station_id station_name city placement latitude longitude monitor_type token active', readings: 'value raw_value status local_hour', weighted_readings: 'hourly_value weighted_value avg_8hr_value',
+  air_quality_index: 'pm25_value pm10_value o3_value no2_value co_value co_8hr_value ias_numeric_value dominant_pollutant dominant_value category risk_level color_name' };
+function base(O, { estaciones = [{ station_id: 'SMAA_004', placement: 'outdoor', active: 1 }, { station_id: 'SMAA_007', placement: 'outdoor', active: 1 }], sinVacios } = {}) {
+  const escrito = [];
+  return { escrito, beginTransaction() {}, commit() {}, rollback() {}, async execute(sql, v) {
+    if (/INFORMATION_SCHEMA/.test(sql)) return [Object.entries(COLS).flatMap(([t, c]) => c.split(' ').map(x => ({ t, c: x, n: t + '.' + x === sinVacios ? 'NO' : 'YES', tipo: 'x' })))];
+    if (/FROM readings r JOIN/.test(sql)) return [O.oficiales.flatMap(o => o.filas.map(([t, k, value]) => ({ station_id: o.id, parameter_id: k, fecha: t.slice(0, 10), hora: +t.slice(11, 13), value, latitude: o.lat, longitude: o.lon })))];
+    if (/FROM stations/.test(sql)) return [estaciones];
+    if (/^\s*(INSERT|UPDATE)/.test(sql)) { assert.strictEqual((sql.match(/\?/g) || []).length, v.length); assert.ok(!v.includes(undefined)); escrito.push([sql, v]); }
+    return [[]];
+  } };
+}
+const corre = (O = copia(), op, simular = true) => { const c = base(O, op); return R.sincroniza(c, { pide: pide(O), ahora: O.ahora, simular }).then(i => ({ i, c })); };
+
+test('equipos que entran y los que quedan fuera, con su motivo', async () => {
+  const { i: { equipos: E } } = await corre();
+  assert.deepStrictEqual(Object.keys(E).filter(k => E[k].publica).sort(), ['SMAA_004', 'SMAA_007', 'SMAA_009']);
+  assert.strictEqual(E.SMAA_010.razon, 'en interiores');
+  assert.strictEqual(E.SMAA_017.razon, 'sin señal');
+  for (const k of ['SMAA_001', 'SMAA_005', 'SMAA_006', 'SMAA_011']) assert.strictEqual(E[k].razon, 'fuera del área del modelo');
+});
+test('gases en blanco: NO2 de 009, CO de 007 y los que siempre dan 0', async () => {
+  const { i: { equipos: E } } = await corre();
+  assert.match(E.SMAA_009.enBlanco.no2, /fuera de rango/); assert.strictEqual(E.SMAA_009.ultima.no2, null);
+  assert.match(E.SMAA_007.enBlanco.co, /fuera de rango/);
+  assert.strictEqual(E.SMAA_009.enBlanco.o3, 'siempre en 0'); assert.strictEqual(E.SMAA_004.enBlanco.co, 'siempre en 0');
+  for (const k of ['SMAA_004', 'SMAA_007']) for (const g of ['o3', 'pm10', 'pm25']) assert.ok(!(g in E[k].enBlanco), k + ' ' + g);
+});
+test('un gas calibrado vuelve solo', async () => {
+  const O = copia(), h = O.smaa.SMAA_009.h; for (const r of h.slice(-20)) r.no2_avg = 30;
+  const { i } = await corre(O); assert.strictEqual(i.equipos.SMAA_009.enBlanco.no2, undefined); assert.strictEqual(i.equipos.SMAA_009.ultima.no2, 30);
+});
+test('si un equipo se muda, su ubicación cambia y decide si entra', async () => {
+  const O = copia(); O.smaa.SMAA_004.latest.fixed_gps = '19.500000,-99.100000'; O.smaa.SMAA_007.latest.fixed_gps = '2.95,-76.70';
+  const { i, c } = await corre(O, {}, false);
+  assert.deepStrictEqual(c.escrito.find(([s, v]) => /UPDATE stations/.test(s) && v.includes('SMAA_004'))[1].slice(0, 2), [19.5, -99.1]);
+  assert.strictEqual(i.equipos.SMAA_007.razon, 'fuera del área del modelo');
+  assert.ok(!c.escrito.some(([, v]) => v.includes('SMAA_007')));
+});
+test('se guarda lo medido y el vacío se escribe', async () => {
+  const { c } = await corre(copia(), {}, false);
+  const L = c.escrito.filter(([s, v]) => /INTO readings/.test(s) && v[0] === 'SMAA_009' && v[1] === 'no2'); assert.ok(L.length >= 23);
+  // La muestra de la red oficial solo trae 36 h: antes de la 01:00 no hay 12 horas para comparar.
+  assert.ok(L.filter(([, v]) => v[2] === '2026-12-29' && v[3] >= 1).every(([, v]) => v[5] === null && Number(v[6]) > 0 && v[7] === 'Invalid'));
+  assert.ok(c.escrito.some(([s, v]) => /INTO stations/.test(s) && v[0] === 'SMAA_009'));
+});
+test('PM de 12 horas y ozono, comprobados a mano para 004', async () => {
+  const { i } = await corre(), u = i.equipos.SMAA_004.ultima, v = D.smaa.SMAA_004.h.slice(-12).reverse().map(r => Math.round(r.pm10_avg + 1e-9));
+  const w = Math.max(.5, Math.round(Math.min(...v) / Math.max(...v) * 100) / 100), s = v.reduce((a, x, n) => a + x * w ** n, 0) / v.reduce((a, _, n) => a + w ** n, 0) * .714;
+  assert.ok(Math.abs(u.pm10_12h - s) < 1e-9); assert.notStrictEqual(u.pm10_12h, u.pm10);
+  assert.strictEqual(u.o3, D.smaa.SMAA_004.h.at(-1).o3_avg);
+});
+test('horas faltantes: dejan de contar como cero y se piden 2 de las 3 recientes', () => {
+  assert.ok(Math.abs(IAS.ponderado([40, 40, 40, ...Array(9).fill(null)], 'pm10') - 40 * .714) < 1e-9);
+  assert.strictEqual(IAS.ponderado([40, null, null, ...Array(9).fill(40)], 'pm10'), null);
+});
+test('simular no escribe; apagado a mano se respeta; base sin preparar no guarda', async () => {
+  assert.strictEqual((await corre()).c.escrito.length, 0);
+  const { i } = await corre(copia(), { estaciones: [{ station_id: 'SMAA_004', active: 0 }] }); assert.strictEqual(i.equipos.SMAA_004.razon, 'apagado en la tabla stations');
+  await assert.rejects(corre(copia(), { sinVacios: 'readings.value' }, false), /readings.value no acepta vacíos/);
+});
+test('sin red oficial sigue funcionando', async () => { const O = copia(); O.oficiales = []; const { i } = await corre(O); assert.strictEqual(i.oficiales, 0); assert.ok(i.equipos.SMAA_004.publica); });
+test('IAS: PM10 con su propia tabla, sin huecos y con PM incluidas', async () => {
+  const f = p => W.recalculateIASWithValidParameters(null, 'X', '', 0, p, {});
+  const a = await f({ pm10: 21.605, o3: 25 }); assert.strictEqual(a.pollutant, 'pm10'); assert.strictEqual(a.iasValue, 24); assert.strictEqual(a.category, 'Buena');
+  assert.ok((await f({ o3: 58.5 })).iasValue > 50); assert.strictEqual((await f({ co: 10 })).category, 'Mala'); assert.strictEqual(await f({ o3: null }), null);
+});
+test('hora 24 y cambio de día', () => {
+  assert.deepStrictEqual(R.aLocal(R.deLocal('2026-12-28', 24)), { fecha: '2026-12-29', hora: 0 });
+  assert.deepStrictEqual(R.aLocal(R.deLocal('2026-12-31', 23) + 1), { fecha: '2027-01-01', hora: 0 });
+});

@@ -8,6 +8,9 @@ const mysql = require('mysql2/promise');
 const axios = require('axios');
 const { S3Client, GetObjectCommand } = require('@aws-sdk/client-s3');
 const weightCalculator = require('./weight-calculator.js');
+const redSmaa = require('./red-smaa.js');
+
+const pideSmaa = async accion => (await axios.get(`${redSmaa.API}?action=${accion}`, { timeout: 30000 })).data;
 
 
 
@@ -119,8 +122,17 @@ function parseFloatFromStringWithUnits(valueString) {
 exports.handler = async (event) => {
   console.log('Starting Smability sensor data collection');
   console.log('Full event received:', JSON.stringify(event));
+  let result = null, mexicoCityTime = new Date();
   
   try {
+    // Solo la red SMAA y sin escribir: informa qué equipos y qué gases entrarían.
+    if (event.simular === true) {
+      const connection = await mysql.createConnection(DB_CONFIG);
+      try {
+        return { statusCode: 200, body: JSON.stringify(await redSmaa.sincroniza(connection, { pide: pideSmaa, simular: true })) };
+      } finally { await connection.end(); }
+    }
+
     // Add test functionality for UNAM IAS update
     if (event.testUnamUpdate === true) {
       console.log("Running UNAM IAS update test");
@@ -214,7 +226,7 @@ exports.handler = async (event) => {
     ==========================`);
     
     // Format date components using Mexico City time
-    const mexicoCityTime = now;
+    mexicoCityTime = now;
     const year = mexicoCityTime.getFullYear().toString();
     const month = (mexicoCityTime.getMonth() + 1).toString().padStart(2, '0');
     const day = mexicoCityTime.getDate().toString().padStart(2, '0');
@@ -226,14 +238,19 @@ exports.handler = async (event) => {
     // Load device configuration from S3
     let deviceConfig;
     try {
-      deviceConfig = await loadDeviceConfigFromS3();
+      // device-config.json ya solo describe equipos anteriores a la red SMAA. Si falta, la red SMAA sigue.
+      try {
+        deviceConfig = await loadDeviceConfigFromS3();
+      } catch (error) {
+        if (event.useBioBox !== true) throw error;
+        console.warn('Sin device-config.json: se omiten los equipos anteriores.', error.message);
+        deviceConfig = { devices: [], sensorTypes: {} };
+      }
       console.log(`Successfully loaded device config with ${deviceConfig.devices.length} devices`);
       
       // Determinar estrategia de procesamiento
       const useBioBox = event.useBioBox === true;
       console.log(`BioBox processing: ${useBioBox ? 'ENABLED' : 'DISABLED'}`);
-      
-      let result;
       
       if (useBioBox) {
         // ===== MODO BIOBOX: Procesar solo dispositivos no-SMAA mediante API directa =====
@@ -317,94 +334,6 @@ exports.handler = async (event) => {
       const connection = await mysql.createConnection(DB_CONFIG);
       
       try {
-        // Find all active SMAA devices (exclude SO2 and micro)
-        const [smaaDevices] = await connection.execute(`
-          SELECT s.station_id, s.token, s.station_name, s.city, s.placement, s.monitor_type 
-          FROM stations s 
-          WHERE s.monitor_type LIKE '%SMAA%' 
-          AND s.monitor_type NOT LIKE '%SMAASO2%' AND s.monitor_type NOT LIKE '%SMAAso2%'
-          AND s.monitor_type NOT LIKE '%SMAAmicro%'
-          AND s.active = 1
-        `);
-        
-        console.log(`Found ${smaaDevices.length} SMAA devices to process with BioBox API`);
-
-        // ADD THIS DIAGNOSTIC CODE RIGHT HERE
-        console.log("Token diagnostics for BioBox processing:");
-        smaaDevices.forEach(device => {
-          console.log(`${device.station_id}: token="${device.token || 'NULL'}" (${typeof device.token})`);
-        });
-
-        const problematicTokens = smaaDevices.filter(d => 
-          !d.token || d.token === "undefined" || d.token === ""
-        );
-
-        if (problematicTokens.length > 0) {
-          console.log(`ALERT: Found ${problematicTokens.length} devices with problematic tokens:`);
-          problematicTokens.forEach(d => console.log(`- ${d.station_id}: "${d.token || 'NULL'}"`));
-        }
-        // END OF DIAGNOSTIC CODE
-        
-        const bioBoxResults = {
-          processed: 0,
-          success: 0,
-          errors: 0,
-          devices: []
-        };
-
-        
-        // Process each SMAA device
-        for (const device of smaaDevices) {
-
-          if (!device.token || device.token === "undefined" || device.token === "") {
-            console.log(`Skipping device ${device.station_id} - invalid token: "${device.token || 'NULL'}"`);
-            bioBoxResults.devices.push({
-              station_id: device.station_id,
-              name: device.station_name,
-              status: 'skipped',
-              reason: 'Invalid or missing token'
-            });
-            continue;
-          }
-          
-          try {
-            bioBoxResults.processed++;
-            
-            // 🚀 BIFURCACIÓN: ¿Es un dispositivo con endpoint propio?
-            if (device.token && device.token.includes('CUSTOM_ENDPOINT')) {
-              console.log(`⚡ Ruta nueva detectada para estación: ${device.station_id}`);
-              await fetchNewStationHourlyData(connection, device.station_id, device.city, device.placement);
-              
-              bioBoxResults.success++;
-              bioBoxResults.devices.push({
-                station_id: device.station_id,
-                name: device.station_name,
-                status: 'success',
-                parameters: ['pm25', 'pm10', 'o3', 'co', 'tmp', 'rh']
-              });
-            } else {
-              // 🪓 AMPUTACIÓN DE BIOBOX: Ya NO llamamos a fetchBioBoxHourlyData
-              console.log(`🛑 API Legacy amputada. Ignorando estación zombi: ${device.station_id}`);
-              bioBoxResults.success++; // Lo marcamos como éxito simulado para evitar errores
-            }
-          } catch (deviceError) {
-            console.error(`Error processing device ${device.station_id}:`, deviceError);
-            bioBoxResults.errors++;
-            bioBoxResults.devices.push({
-              station_id: device.station_id,
-              name: device.station_name,
-              status: 'error',
-              error: deviceError.message
-            });
-          }
-        }
-        
-        // Initialize result object if not already defined
-        const result = {
-          timestamp: mexicoCityTime.toISOString(),
-          bioBoxProcessing: bioBoxResults
-        };
-
         // After BioBox processing, run weight calculator on the same hour
         const currentDate = mexicoCityTime.toISOString().split('T')[0]; // Get YYYY-MM-DD
         const currentHour = mexicoCityTime.getHours();
@@ -460,39 +389,28 @@ exports.handler = async (event) => {
         } catch (weightError) {
           console.error('Error running weight calculator after BioBox processing:', weightError);
         }
-        // ===== END OF ADDED CODE =====
+
+        // Al final, para que sus valores queden sobre los del cálculo anterior.
+        result = { ...result, timestamp: mexicoCityTime.toISOString(), redSmaa: await redSmaa.sincroniza(connection, { pide: pideSmaa }) };
 
 
       } catch (bioBoxError) {
         console.error("Error in BioBox processing:", bioBoxError);
-        result.bioBoxProcessing = {
-          status: 'error',
-          message: bioBoxError.message
-        };
+        result = { ...result, redSmaa: { error: bioBoxError.message } };
       } finally {
         // Close connection
         await connection.end();
       }
     }
 
-    // Ensure result is defined before returning
-    let finalResult;
-    if (typeof result !== 'undefined') {
-      finalResult = result;
-    } else {
-      finalResult = {
-        timestamp: mexicoCityTime.toISOString(),
-        message: 'Data collection completed'
-      };
-    }
-    
+    const fallo = result?.redSmaa?.error;
     // Return success response
     return {
-      statusCode: 200,
+      statusCode: fallo ? 500 : 200,
       body: JSON.stringify({
-        message: 'Smability data collection completed successfully',
+        message: fallo ? 'Smability data collection failed: ' + fallo : 'Smability data collection completed successfully',
         timestamp: mexicoCityTime.toISOString(),
-        result: finalResult
+        result
       })
     };
   } catch (error) {
@@ -502,86 +420,13 @@ exports.handler = async (event) => {
       name: error.name
     });
 
-    // Ensure result is defined for all execution paths
-    const finalResult = result || {
-      timestamp: mexicoCityTime.toISOString(),
-      processed: 0,
-      success: 0
-    };
-    
     return {
-      statusCode: 200,
-      body: JSON.stringify({
-        message: 'Smability data collection completed successfully',
-        timestamp: mexicoCityTime.toISOString(),
-        result: finalResult
-      })
+      statusCode: 500,
+      body: JSON.stringify({ message: 'Smability data collection failed: ' + error.message, timestamp: mexicoCityTime.toISOString(), result })
     };
   }
 };
 
-/**
- * 🚀 Ingesta datos del nuevo endpoint basado en deviceID (SMAA_003, SMAA_004, etc)
- */
-async function fetchNewStationHourlyData(connection, stationId, city, placement) {
-  try {
-    const apiUrl = `https://jciiy1ok97.execute-api.us-east-1.amazonaws.com/default/getData?action=hourly_history&deviceID=${stationId}&days=1`;
-    
-    console.log(`📡 Consultando API custom para: ${stationId}`);
-    const response = await axios.get(apiUrl, { timeout: 30000 });
-
-    if (!response.data || !Array.isArray(response.data.data)) {
-      console.warn(`⚠️ Sin datos en la respuesta para ${stationId}`);
-      return;
-    }
-
-    const records = response.data.data;
-    console.log(`📊 Procesando ${records.length} registros para ${stationId}`);
-
-    for (const record of records) {
-      if (!record.hour_timestamp_utc) continue;
-
-      // Construimos la fecha original UTC del sensor
-      const dateUtc = new Date(record.hour_timestamp_utc * 1000);
-      
-      // 👇 AJUSTE DE INTERVALO: Sumamos +1 hora (3,600,000 ms) para alinear al cierre
-      dateUtc.setTime(dateUtc.getTime() + (60 * 60 * 1000));
-      
-      // Conversión a la zona horaria local de CDMX (UTC-6)
-      const dateLocal = new Date(dateUtc.getTime() - (6 * 60 * 60 * 1000));
-      
-      const readingDate = dateLocal.toISOString().split('T')[0];
-      const readingHour = dateLocal.getHours();
-
-      // Mapeo ignorando métricas que la BD no soporta
-      const hourlyData = {
-        pm25: record.pm25_avg !== undefined ? record.pm25_avg : null,
-        pm10: record.pm10_avg !== undefined ? record.pm10_avg : null,
-        o3: record.o3_avg !== undefined ? record.o3_avg : null,
-        // 🛡️ FIX CO: Convertimos ppb a ppm dividiendo entre 1000
-        co: (record.co_avg !== undefined && record.co_avg !== null) ? (record.co_avg / 1000) : null,
-        tmp: record.temperature_avg !== undefined ? record.temperature_avg : null,
-        rh: record.humidity_avg !== undefined ? record.humidity_avg : null
-      };
-
-      // Usamos tu misma función core de guardado (storeWithCorrectFieldMapping)
-      await storeWithCorrectFieldMapping(
-        connection, 
-        stationId, 
-        readingDate, 
-        readingHour, 
-        city, 
-        placement, 
-        hourlyData
-      );
-    }
-    console.log(`✅ Sincronización API Custom exitosa: ${stationId}`);
-  } catch (error) {
-    console.error(`❌ Error en fetchNewStationHourlyData (${stationId}): ${error.message}`);
-    throw error; // Propagamos el error para que bioBoxResults lo cachee como "error"
-  }
-}
-// Updated version with proper token validation
 async function fetchBioBoxHourlyData(connection, tokenId) {
   try {
     // Enhanced validation with detailed logging
@@ -1281,7 +1126,8 @@ async function processDeviceData(deviceConfig, timestamp) {
   console.log('Processing data for all active devices');
   
   // Get active devices
-  const activeDevices = deviceConfig.devices.filter(device => device.active === true);
+  // Los SMAA_nnn se leen de su propia API (red-smaa.js): el archivo no puede cambiarles nombre, ciudad ni coordenadas.
+  const activeDevices = deviceConfig.devices.filter(device => device.active === true && !redSmaa.ES_SMAA.test(device.station_id || ''));
   console.log(`Found ${activeDevices.length} active devices`);
   
   // Initialize or increment run counter for offline device tracking
