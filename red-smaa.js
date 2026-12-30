@@ -15,7 +15,7 @@ const CERCANAS = 3;
 const ES_SMAA = /^SMAA_\d+$/;
 const CAMPO = { pm25: 'pm25_avg', pm10: 'pm10_avg', o3: 'o3_avg', no2: 'no2_avg', co: 'co_avg', tmp: 'temperature_avg', rh: 'humidity_avg' };
 const VARS = ['pm25', 'pm10', 'o3', 'no2', 'co'];
-const NIVEL = [null, ['Buena', 'Bajo', 'Verde'], ['Regular', 'Moderado', 'Amarillo'], ['Mala', 'Alto', 'Naranja'], ['Muy Mala', 'Muy Alto', 'Rojo'], ['Extremadamente Mala', 'Extremadamente Alto', 'Púrpura']];
+const NIVEL = [null, ['Buena', 'Bajo', 'Verde'], ['Aceptable', 'Moderado', 'Amarillo'], ['Mala', 'Alto', 'Naranja'], ['Muy Mala', 'Muy Alto', 'Rojo'], ['Extremadamente Mala', 'Extremadamente Alto', 'Púrpura']];
 
 const hay = v => v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v));
 const mediana = a => { const s = a.filter(hay).map(Number).sort((x, y) => x - y), m = s.length >> 1; return s.length ? (s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2) : null; };
