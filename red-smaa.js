@@ -54,9 +54,10 @@ function interiores(equipos, h) {
 }
 
 // Equipo válido: null si pasa, o el motivo por el que queda fuera.
-function motivoEquipo({ lugar, interior, segundos, conDatos }) {
+function motivoEquipo({ lugar, interior, segundos, conDatos, movil }) {
   if (!lugar) return 'sin ubicación';
   if (!dentro(lugar)) return 'fuera del área del modelo';
+  if (movil) return 'en modo móvil';                                             // de recorrido: su posición fija no es donde mide
   if (interior) return 'en interiores';
   if (!(segundos <= 3600)) return 'sin señal';
   if (conDatos < MINIMO) return 'pocas horas con datos';
@@ -87,6 +88,7 @@ function calcula(equipo, oficiales, cierre) {
   const limpio = {}, motivos = {};
   for (let h = desde; h <= cierre; h++) {
     const c = equipo.horas[h]; if (!c) continue;
+    if (equipo.cerrado?.has(h)) { limpio[h] = Object.fromEntries(Object.keys(CAMPO).map(k => [k, null])); continue; }   // estuvo en interiores
     limpio[h] = { tmp: c.tmp, rh: c.rh };
     for (const k of VARS) {
       const v = c[k], razon = motivoGas(serie(equipo.horas, k, h), Array.from({ length: HORAS }, (_, i) => refs[k].en(h - HORAS + 1 + i)));
@@ -109,7 +111,7 @@ async function leeEquipos(pide) {
   const lista = ((await pide('devices')).devices || []).map(d => d.deviceID).filter(id => ES_SMAA.test(id)), salida = [];
   for (const id of lista) try {                                                  // de uno en uno: muchas peticiones juntas dan error 500
     const u = (await pide('latest&deviceID=' + id)).data || {}, lugar = ubicacion(u.fixed_gps);
-    const e = { id, lugar, segundos: u.last_seen_seconds, horas: {} };
+    const e = { id, lugar, segundos: u.last_seen_seconds, movil: Number(u.mode) === 1, horas: {} };
     if (lugar && dentro(lugar) && e.segundos <= 3600) e.horas = porHora((await pide(`hourly_history&deviceID=${id}&days=3`)).data);
     salida.push(e);
   } catch (error) { salida.push({ id, error: error.message, horas: {} }); }
@@ -192,7 +194,10 @@ async function revisaBase(connection) {
 async function sincroniza(connection, { pide, ahora = Date.now(), simular = false }) {
   const cierre = Math.floor(ahora / 3600000), equipos = await leeEquipos(pide);
   if (!equipos.some(e => !e.error)) throw new Error('La API SMAA no entregó equipos');
-  const adentro = interiores(equipos.filter(e => e.lugar && dentro(e.lugar)), cierre);
+  // Hora por hora, para que lo medido en interiores tampoco cuente en los promedios cuando el equipo sale a la calle.
+  const enArea = equipos.filter(e => e.lugar && dentro(e.lugar)), adentro = interiores(enArea, cierre);
+  for (const e of enArea) e.cerrado = new Set();
+  for (let h = cierre - HORAS - 12; h <= cierre; h++) for (const [id, si] of Object.entries(interiores(enArea, h))) if (si) enArea.find(e => e.id === id).cerrado.add(h);
   let oficiales = [], aviso = null;
   try { oficiales = await leeOficiales(connection, cierre); } catch (error) { aviso = error.message; }
   if (!oficiales.length) console.warn('Sin horas de la red oficial: no se puede revisar si un gas está fuera de rango.', aviso || '');

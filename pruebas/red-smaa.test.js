@@ -45,6 +45,18 @@ test('si un equipo se muda, su ubicación cambia y decide si entra', async () =>
   assert.strictEqual(i.equipos.SMAA_007.razon, 'fuera del área del modelo');
   assert.ok(!c.escrito.some(([, v]) => v.includes('SMAA_007')));
 });
+test('un equipo en recorrido no entra; al volver a modo fijo, sí', async () => {
+  const O = copia(); O.smaa.SMAA_004.latest.mode = 1; assert.strictEqual((await corre(O)).i.equipos.SMAA_004.razon, 'en modo móvil');
+  O.smaa.SMAA_004.latest.mode = 0; assert.ok((await corre(O)).i.equipos.SMAA_004.publica);
+});
+test('al salir de interiores entra, sin arrastrar lo que midió adentro', async () => {
+  const O = copia(), calle = Object.fromEntries(O.smaa.SMAA_007.h.map(r => [r.hour_timestamp_utc, r])), n = 3;
+  for (const r of O.smaa.SMAA_010.h.slice(-n)) for (const k of ['temperature_avg', 'humidity_avg']) r[k] = calle[r.hour_timestamp_utc][k];
+  const { i, c } = await corre(O, {}, false), L = c.escrito.filter(([s, v]) => /INTO readings/.test(s) && v[0] === 'SMAA_010' && v[1] === 'pm25');
+  assert.ok(i.equipos.SMAA_010.publica); assert.strictEqual(L.filter(([, v]) => v[5] !== null).length, n); assert.ok(L.length > 20);
+  const x = O.smaa.SMAA_010.h.slice(-n).reverse().map(r => Math.round(r.pm25_avg)), w = Math.max(.5, Math.round(Math.min(...x) / Math.max(...x) * 100) / 100);
+  assert.ok(Math.abs(i.equipos.SMAA_010.ultima.pm25_12h - x.reduce((a, v, j) => a + v * w ** j, 0) / x.reduce((a, _, j) => a + w ** j, 0) * .694) < 1e-9);
+});
 test('se guarda lo medido y el vacío se escribe', async () => {
   const { c } = await corre(copia(), {}, false);
   const L = c.escrito.filter(([s, v]) => /INTO readings/.test(s) && v[0] === 'SMAA_009' && v[1] === 'no2'); assert.ok(L.length >= 23);
