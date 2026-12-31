@@ -6,7 +6,7 @@ Función AWS Lambda que cada hora lee la red de equipos SMAA y la guarda en la b
 
 1. Pide a la API SMAA la lista de equipos, su última ubicación (`fixed_gps`) y sus promedios por hora.
 2. Decide qué equipos entran: con señal en la última hora, dentro del área del modelo, en exteriores, en modo fijo y con 12 horas de datos en las últimas 24. **Un equipo nuevo entra solo**; no hay lista que actualizar ni tope de equipos. Para sacar uno a mano: `active = 0` en la tabla `stations`.
-3. Deja en blanco los contaminantes fuera de rango; vuelven solos al calibrarse. Lo medido se conserva en `readings.raw_value`.
+3. Deja en blanco los contaminantes fuera de rango (promedio de 24 h 3 veces mayor o menor que el de las 3 oficiales cercanas, y con diferencia mayor a la holgura del sensor); vuelven solos al calibrarse. Lo medido se conserva en `readings.raw_value`.
 4. Calcula PM de 12 h, CO de 8 h e IAS con la NOM-172 y escribe en `stations`, `readings`, `weighted_readings` y `air_quality_index`.
 
 ## 📂 Estructura del Repositorio
