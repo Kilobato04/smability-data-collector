@@ -7,6 +7,7 @@ const INDICE = ['pm25', 'pm10', 'o3', 'no2', 'so2', 'co'];
 const NIVEL = [null, ['Buena', 'Bajo', 'Verde'], ['Aceptable', 'Moderado', 'Amarillo'], ['Mala', 'Alto', 'Naranja'], ['Muy Mala', 'Muy Alto', 'Rojo'], ['Extremadamente Mala', 'Extremadamente Alto', 'Púrpura']];
 const SIN_DATO = ['-', 'n/d', 'nr', 'nv', '**', 'na', 'n/a'];
 const FECHA = /^fecha/i, HORA = /^hora/i;
+const PRINCIPALES = ['pm25', 'pm10', 'o3'];                                       // sin ninguno de estos no hay IAS: solo con CO o NO2 saldría «Buena» sin saberlo
 const SMAA = /^SMAA_\d+$/;                                                        // esos equipos los escribe SmabilityDataCollector
 const VALORES = ['pm25_value', 'pm10_value', 'o3_value', 'no2_value', 'so2_value', 'co_value'];
 const DEL_IAS = ['ias_numeric_value', 'dominant_pollutant', 'dominant_value', 'category', 'risk_level', 'color_name'];
@@ -44,7 +45,7 @@ export function lee(doc, parametro) {
 
 // Lo que va en air_quality_index para una estación y una hora. `de(k, h)` da el promedio horario: PM en µg/m³ y gases en ppb.
 export function renglon(de, h) {
-  const v = Object.fromEntries(INDICE.map(k => [k, IAS.base(de, k, h)])), i = IAS.indice(de, INDICE, h), n = i && NIVEL[i.nivel], enBase = (k, x) => x === null ? null : k === 'co' ? x / 1000 : x;
+  const v = Object.fromEntries(INDICE.map(k => [k, IAS.base(de, k, h)])), i = PRINCIPALES.some(k => v[k] !== null) ? IAS.indice(de, INDICE, h) : null, n = i && NIVEL[i.nivel], enBase = (k, x) => x === null ? null : k === 'co' ? x / 1000 : x;
   return {
     ...Object.fromEntries(INDICE.map(k => [k + '_value', enBase(k, v[k])])),                  // el CO se guarda en ppm
     ias_numeric_value: i ? i.n ?? 201 : null, dominant_pollutant: i ? i.max : null, dominant_value: i ? enBase(i.max, i.por[i.max].v) : null,
@@ -57,7 +58,7 @@ const igual = (a, b) => a === null || a === undefined || b === null || b === und
 
 export async function corre({ connection, baja, documento, horas = 24, ahora = Date.now(), simular = false }) {
   const cierre = Math.floor(ahora / 3600000), desde = cierre - Math.min(Math.max(horas, 1), 24 * 31) + 1, F = aLocal(desde - 12).fecha;
-  const informe = { cierre: aLocal(cierre), horas: cierre - desde + 1, simular, lecturas: {}, errores: {}, nuevas: 0, cambiadas: 0, borradas: 0, iguales: 0, ejemplos: [] };
+  const informe = { cierre: aLocal(cierre), horas: cierre - desde + 1, simular, lecturas: {}, errores: {}, nuevas: 0, cambiadas: 0, borradas: 0, iguales: 0, ejemplos: [], ultima: [] };
   const [est] = await connection.query('SELECT station_id FROM stations'), validas = new Set(est.map(e => e.station_id).filter(id => !SMAA.test(id)));
 
   // 1. Lecturas de la ventana. Cada corrida la repasa completa: el NO2 y el O3 que llegan tarde entran solos.
@@ -76,14 +77,22 @@ export async function corre({ connection, baja, documento, horas = 24, ahora = D
     [nuevas.slice(i, i + 500).map(x => { const l = aLocal(x.h); return [x.id, x.parametro, l.fecha, l.hora, x.v, x.crudo, x.v === null ? 'NR' : 'Valid']; })]);
 
   // 2. Promedios e IAS, con lo que hay en `readings` más lo recién bajado.
-  const D = {}, pon = (id, k, h, v) => { if (validas.has(id)) ((D[id] ||= {})[h] ||= {})[k] = v === null ? null : Number(v) * (k === 'co' ? 1000 : 1); };
+  // Una concentración negativa es una lectura fallida: no cuenta. En `readings` se queda como llegó.
+  const D = {}, negativas = new Map(), pon = (id, k, h, v) => {
+    if (!validas.has(id)) return;
+    const n = v === null ? null : Number(v), mala = n !== null && !(n >= 0); if (mala) negativas.set(id + ' ' + k, (negativas.get(id + ' ' + k) || 0) + 1);
+    ((D[id] ||= {})[h] ||= {})[k] = n === null || mala ? null : n * (k === 'co' ? 1000 : 1);
+  };
   const [guardadas] = await connection.query(`SELECT station_id, parameter_id, DATE_FORMAT(reading_date, '%Y-%m-%d') AS fecha, reading_hour AS hora, value FROM readings
     WHERE parameter_id IN (?) AND reading_date >= ? AND value IS NOT NULL`, [INDICE, F]);
   for (const r of guardadas) pon(r.station_id, r.parameter_id, deLocal(r.fecha, r.hora), r.value);
   for (const x of nuevas) if (INDICE.includes(x.parametro)) pon(x.id, x.parametro, x.h, x.v);
 
+  informe.negativas = Object.fromEntries(negativas);
+
   const [cols] = await connection.query("SELECT COLUMN_NAME AS c, IS_NULLABLE AS n FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'air_quality_index'");
   const admite = new Set(cols.filter(c => c.n === 'YES').map(c => c.c));
+  informe.noAdmitenVacio = DEL_IAS.concat(VALORES).filter(c => !admite.has(c));
   const [ya] = await connection.query(`SELECT id, station_id, DATE_FORMAT(reading_date, '%Y-%m-%d') AS fecha, reading_hour AS hora, ${[...VALORES, ...DEL_IAS].join(', ')}
     FROM air_quality_index WHERE reading_date >= ?`, [aLocal(desde).fecha]);
   const existe = new Map(ya.map(r => [r.station_id + '|' + deLocal(r.fecha, r.hora), r])), altas = [], cambios = [], bajas = [];
@@ -91,6 +100,7 @@ export async function corre({ connection, baja, documento, horas = 24, ahora = D
 
   for (let h = desde; h <= cierre; h++) for (const id of validas) {
     const r = renglon((k, t) => D[id]?.[t]?.[k] ?? null, h), hayAlgo = VALORES.some(c => r[c] !== null), antes = existe.get(id + '|' + h);
+    if (h === cierre - 1 && hayAlgo) informe.ultima.push(`${id} ${r.ias_numeric_value ?? 'sin IAS'} ${r.dominant_pollutant ?? ''}`.trim());
     if (!antes) { if (hayAlgo) { altas.push([id, h, r]); muestra(id, h, null, r); } continue; }
     // Sin dato para el índice: vacío si la columna lo admite.
     const campos = Object.entries(r).filter(([c, v]) => v !== null || admite.has(c));

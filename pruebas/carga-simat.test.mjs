@@ -65,6 +65,15 @@ test('un gas que llega tarde entra en la siguiente corrida, y si una página fal
   await assert.rejects(corre({ connection: S, documento, ahora, baja: async () => '<html></html>' }), /no entregó datos/);
 });
 
+test('una lectura negativa no detiene la carga ni cuenta, y sin PM ni ozono no hay IAS', async () => {
+  const S = base([]), ahora = Date.parse('2026-12-31T18:03:00Z'), cierre = Math.floor(ahora / 3600000), de = u => /parametro=(\w+)/.exec(u)[1].replace(/^pm2$/, 'pm25');
+  const i = await corre({ connection: S, documento, ahora, baja: async u => { const p = de(u); return pagina(p, cierre, (k, h) => k === 'o3' ? '-3' : k === 'pm10' && h === cierre ? '-1' : valor(k, h)); } });
+  assert.ok(i.negativas['BJU o3'] >= 24); const r = fila(S, '2026-12-31', 12); assert.strictEqual(r.o3_value ?? null, null); assert.ok(r.pm10_value > 0 && r.category);
+  for (const k of ['o3', 'no2', 'so2', 'pm10', 'pm25']) assert.doesNotThrow(() => renglon((x, h) => x === k ? 0 : null, 500000));
+  const solo = renglon(k => k === 'co' ? 1200 : k === 'no2' ? 30 : null, 500000);
+  assert.deepStrictEqual([solo.ias_numeric_value, solo.category, solo.co_value, solo.no2_value], [null, null, 1.2, 30]);
+});
+
 test('IAS con los cortes de la norma: BJU del 31-dic a las 11:00 no es Mala', () => {
   const r = renglon((k, h) => ({ pm10: 36.6 / .714, pm25: 19.23 / .694, co: 1230 })[k] ?? null, 500000);
   assert.deepStrictEqual([r.category, r.dominant_pollutant], ['Aceptable', 'pm25']); assert.ok(r.ias_numeric_value > 50 && r.ias_numeric_value <= 100);
