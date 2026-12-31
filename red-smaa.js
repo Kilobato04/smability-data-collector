@@ -6,7 +6,8 @@ const IAS = require('./norma/ias.js');
 const API = process.env.SMAA_API_URL || 'https://jciiy1ok97.execute-api.us-east-1.amazonaws.com/default/getData';
 const AREA = { latMin: 19.13, latMax: 19.80, lonMin: -99.40, lonMax: -98.80 };   // la malla del modelo de AireGPT
 const TOPE = { o3: 600, no2: 1000, co: 50000, pm10: 2000, pm25: 1000 };         // límite físico por hora: gases en ppb, PM en µg/m³
-const VECES = 3;            // la mediana del día contra la de las oficiales cercanas
+const VECES = 3;            // el promedio del día contra el de las oficiales cercanas
+const HOLGURA = { o3: 20, no2: 20, co: 300, pm10: 10, pm25: 10 };               // y además esta diferencia: de noche el ozono oficial baja a 2 ppb y 15 ya sería «7 veces más»
 const HORAS = 24;           // horas que se revisan, y horas que se guardan en cada corrida
 const MINIMO = 12;          // horas con datos para poder juzgar
 const COMPLETA = 75;        // % de lecturas para que una hora cuente
@@ -18,6 +19,7 @@ const VARS = ['pm25', 'pm10', 'o3', 'no2', 'co'];
 const NIVEL = [null, ['Buena', 'Bajo', 'Verde'], ['Aceptable', 'Moderado', 'Amarillo'], ['Mala', 'Alto', 'Naranja'], ['Muy Mala', 'Muy Alto', 'Rojo'], ['Extremadamente Mala', 'Extremadamente Alto', 'Púrpura']];
 
 const hay = v => v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v));
+const media = a => a.reduce((x, y) => x + Number(y), 0) / a.length;
 const mediana = a => { const s = a.filter(hay).map(Number).sort((x, y) => x - y), m = s.length >> 1; return s.length ? (s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2) : null; };
 
 // Las horas se numeran por su cierre, en segundos UTC / 3600. CDMX es UTC-6 todo el año. La hora 24 es la 0 del día siguiente.
@@ -69,14 +71,15 @@ function motivoEquipo({ lugar, interior, segundos, conDatos, movil }) {
 }
 
 // Contaminante válido: null si pasa, o el motivo por el que se deja en blanco. `equipo` y `oficial` son las mismas 24 horas.
-function motivoGas(equipo, oficial) {
+function motivoGas(equipo, oficial, holgura = 0) {
   const e = equipo.filter(hay);
   if (e.length < MINIMO) return 'pocas horas con datos';
   if (e.every(v => v === 0)) return 'siempre en 0';
   const pares = equipo.map((v, i) => [v, oficial[i]]).filter(([a, b]) => hay(a) && hay(b));
   if (pares.length < MINIMO) return null;                                        // sin referencia no se castiga al equipo
-  const a = mediana(pares.map(p => p[0])), b = mediana(pares.map(p => p[1]));
-  return b > 0 && (a > b * VECES || a < b / VECES) ? `fuera de rango: ${a.toFixed(0)} contra ${b.toFixed(0)}` : null;
+  // Promedio y no mediana: la mediana del ozono la deciden las horas de la noche y borraba tardes que sí coincidían.
+  const a = media(pares.map(p => p[0])), b = media(pares.map(p => p[1]));
+  return b > 0 && Math.abs(a - b) > holgura && (a > b * VECES || a < b / VECES) ? `fuera de rango: ${a.toFixed(0)} contra ${b.toFixed(0)}` : null;
 }
 
 // Mediana por hora de las 3 oficiales más cercanas que sí miden `k`. `oficiales` = [{id, lat, lon, horas}], gases en ppb.
@@ -89,15 +92,16 @@ function referencia(oficiales, lugar, k, desde, hasta) {
 // Lo que se guarda de un equipo válido: por hora, lo medido (crudo), lo que se publica (null si no pasa), PM de 12 h, CO de 8 h e IAS.
 function calcula(equipo, oficiales, cierre) {
   const desde = cierre - HORAS - 12 - HORAS, refs = Object.fromEntries(VARS.map(k => [k, referencia(oficiales, equipo.lugar, k, cierre - HORAS + 1, cierre)]));
-  const limpio = {}, motivos = {};
+  const limpio = {}, motivos = {}, antes = {};
   for (let h = desde; h <= cierre; h++) {
     const c = equipo.horas[h]; if (!c) continue;
     if (equipo.cerrado?.has(h)) { limpio[h] = Object.fromEntries(Object.keys(CAMPO).map(k => [k, null])); continue; }   // estuvo en interiores
     limpio[h] = { tmp: c.tmp, rh: c.rh };
     for (const k of VARS) {
-      const v = c[k], razon = motivoGas(serie(equipo.horas, k, h), Array.from({ length: HORAS }, (_, i) => refs[k].en(h - HORAS + 1 + i)));
+      const v = c[k], razon = motivoGas(serie(equipo.horas, k, h), Array.from({ length: HORAS }, (_, i) => refs[k].en(h - HORAS + 1 + i)), HOLGURA[k]);
       limpio[h][k] = razon || v === null || v > TOPE[k] ? null : v;
       if (h === cierre && razon) motivos[k] = razon;
+      if (h > cierre - HORAS && h < cierre && razon && v) antes[k] = [...(antes[k] || []), aLocal(h).hora + ' h ' + razon];
     }
   }
   const de = (k, h) => limpio[h]?.[k] ?? null, filas = [];
@@ -107,7 +111,7 @@ function calcula(equipo, oficiales, cierre) {
     filas.push({ h, ...aLocal(h), crudo: equipo.horas[h], valor: limpio[h], pm25_12h: IAS.base(de, 'pm25', h), pm10_12h: IAS.base(de, 'pm10', h), co_8h: IAS.base(de, 'co', h),
       ias: i && { n: i.n ?? 201, contaminante: i.max, valor: i.por[i.max].v, categoria: NIVEL[i.nivel][0], riesgo: NIVEL[i.nivel][1], color: NIVEL[i.nivel][2] } });
   }
-  return { filas, motivos, referencias: Object.fromEntries(VARS.map(k => [k, refs[k].ids])) };
+  return { filas, motivos, antes, referencias: Object.fromEntries(VARS.map(k => [k, refs[k].ids])) };
 }
 
 // ---------- Lectura ----------
@@ -232,7 +236,7 @@ async function sincroniza(connection, { pide, ahora = Date.now(), simular = fals
       ...e, interior: adentro[e.id] ?? est?.placement === 'indoor', conDatos: serie(e.horas, 'pm25', cierre).filter(hay).length });
     if (razon) { informe.equipos[e.id] = { publica: false, razon }; continue; }
     const r = calcula(e, oficiales, cierre), u = r.filas[r.filas.length - 1];
-    informe.equipos[e.id] = { publica: true, lugar: e.lugar, nuevo: !est, enBlanco: r.motivos, referencias: r.referencias, ultima: u && { fecha: u.fecha, hora: u.hora, ...u.valor, pm25_12h: u.pm25_12h, pm10_12h: u.pm10_12h, ias: u.ias } };
+    informe.equipos[e.id] = { publica: true, lugar: e.lugar, nuevo: !est, enBlanco: r.motivos, antes: r.antes, referencias: r.referencias, ultima: u && { fecha: u.fecha, hora: u.hora, ...u.valor, pm25_12h: u.pm25_12h, pm10_12h: u.pm10_12h, ias: u.ias } };
     if (!simular) try { await guarda(connection, e, est, r); } catch (error) { console.error('No se guardó', e.id, error); informe.equipos[e.id] = { publica: false, razon: 'error al guardar: ' + error.message }; }
   }
   console.log('Red SMAA:', JSON.stringify(informe));

@@ -89,6 +89,16 @@ test('la segunda categoría se llama Aceptable, como en la norma y en la red ofi
   const O = copia(); for (const r of O.smaa.SMAA_004.h) r.pm25_avg = 30;          // 30 × 0.694 = 20.8
   assert.strictEqual((await corre(O)).i.equipos.SMAA_004.ultima.ias.categoria, 'Aceptable');
 });
+test('el ozono alto de la tarde no se borra porque de noche el oficial baje a casi 0', () => {
+  // SMAA_004 contra las 3 oficiales cercanas, 24 h al 30-dic 23:00. Con medianas daba 28 contra 7 y lo dejaba en blanco.
+  const e = [18, 17, 15, 14, 13, 12, 12, 11, 11, 13, 19, 26, 36, 48, 65, 86, 89, 90, 90, 66, 53, 44, 34, 28];
+  const o = [null, 2, 3, 3, 6, 3, 2, 2, 2, 5, 15, 30, 49, 63, 79, 90, 89.5, 93.5, 43, 44, 25, 7, 3, 7];
+  assert.strictEqual(R.motivoGas(e, o, 20), null);
+  // Solo con horas de la noche: 15 contra 3 ppb está dentro de lo que puede errar el sensor.
+  assert.strictEqual(R.motivoGas(Array(24).fill(15), Array(24).fill(3), 20), null);
+  assert.match(R.motivoGas(Array(24).fill(177), Array(24).fill(36), 20), /fuera de rango/);
+  assert.match(R.motivoGas(Array(24).fill(75), Array(24).fill(690), 300), /fuera de rango/);
+});
 test('equipos nuevos en CDMX entran solos, sin tope ni altas a mano', async () => {
   const O = copia(), nuevos = ['SMAA_020', 'SMAA_030', 'SMAA_101', ...Array.from({ length: 60 }, (_, i) => 'SMAA_' + (200 + i))];
   nuevos.forEach((id, i) => { O.devices.push(id); O.smaa[id] = JSON.parse(JSON.stringify(O.smaa.SMAA_004)); O.smaa[id].latest.fixed_gps = `${19.25 + i * .008},-99.1${i % 10}`; });
