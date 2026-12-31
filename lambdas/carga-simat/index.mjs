@@ -11,7 +11,7 @@ import { JSDOM } from 'jsdom';
 import { DB_CONFIG } from './base.mjs';
 import { corre } from './carga.mjs';
 
-const TRAMOS = [[0, 15], [25, 27], [42, 44]];
+const TRAMOS = [[0, 15], [22, 27], [42, 44]];
 
 const baja = (url, saltos = 3) => new Promise((bien, mal) => {
   const r = (url.startsWith('https') ? https : http).get(url, { headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'text/html' } }, x => {

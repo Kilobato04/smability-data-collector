@@ -12,6 +12,8 @@ const SMAA = /^SMAA_\d+$/;                                                      
 const VALORES = ['pm25_value', 'pm10_value', 'o3_value', 'no2_value', 'so2_value', 'co_value'];
 const DEL_IAS = ['ias_numeric_value', 'dominant_pollutant', 'dominant_value', 'category', 'risk_level', 'color_name'];
 
+const SIN_IAS = { dominant_pollutant: 'unknown', dominant_value: 0, category: 'Sin datos', risk_level: 'Sin datos', color_name: 'Gris' };   // «unknown» y 0 ya los usaba la versión anterior
+
 const dos = n => String(n).padStart(2, '0');
 export const aLocal = h => { const d = new Date((h - 6) * 3600000); return { fecha: d.toISOString().slice(0, 10), hora: d.getUTCHours() }; };
 export const deLocal = (fecha, hora) => Date.parse(fecha + 'T00:00:00Z') / 3600000 + Number(hora) + 6;
@@ -90,20 +92,26 @@ export async function corre({ connection, baja, documento, horas = 24, ahora = D
 
   informe.negativas = Object.fromEntries(negativas);
 
-  const [cols] = await connection.query("SELECT COLUMN_NAME AS c, IS_NULLABLE AS n FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'air_quality_index'");
+  const [cols] = await connection.query("SELECT COLUMN_NAME AS c, IS_NULLABLE AS n, COLUMN_TYPE AS tipo, COLUMN_DEFAULT AS d FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'air_quality_index'");
   const admite = new Set(cols.filter(c => c.n === 'YES').map(c => c.c));
   informe.noAdmitenVacio = DEL_IAS.concat(VALORES).filter(c => !admite.has(c));
+  // Hora sin IAS: vacío si la columna lo admite; si no, un texto que lo diga, y si tampoco cabe, el valor de fábrica de la columna.
+  const vacio = Object.fromEntries(cols.filter(c => DEL_IAS.includes(c.c)).map(({ c, n, tipo, d }) => {
+    const t = String(tipo).toLowerCase(), x = SIN_IAS[c], largo = Number(/char\((\d+)\)/.exec(t)?.[1] ?? (/text/.test(t) ? 255 : 0));
+    return [c, n === 'YES' ? null : x === 0 || typeof x === 'string' && (x.length <= largo || t.startsWith('enum') && t.includes(`'${x.toLowerCase()}'`)) ? x : d ?? undefined];
+  }));
+  informe.sinIas = vacio;
   const [ya] = await connection.query(`SELECT id, station_id, DATE_FORMAT(reading_date, '%Y-%m-%d') AS fecha, reading_hour AS hora, ${[...VALORES, ...DEL_IAS].join(', ')}
     FROM air_quality_index WHERE reading_date >= ?`, [aLocal(desde).fecha]);
   const existe = new Map(ya.map(r => [r.station_id + '|' + deLocal(r.fecha, r.hora), r])), altas = [], cambios = [], bajas = [];
   const muestra = (id, h, antes, r) => { if (id === 'BJU' && informe.ejemplos.length < 24) informe.ejemplos.push([id, Object.values(aLocal(h)).join(' ') + ' h', antes ? [antes.ias_numeric_value, antes.dominant_pollutant] : null, r ? [r.ias_numeric_value, r.dominant_pollutant] : null]); };
 
   for (let h = desde; h <= cierre; h++) for (const id of validas) {
-    const r = renglon((k, t) => D[id]?.[t]?.[k] ?? null, h), hayAlgo = VALORES.some(c => r[c] !== null), antes = existe.get(id + '|' + h);
-    if (h === cierre - 1 && hayAlgo) informe.ultima.push(`${id} ${r.ias_numeric_value ?? 'sin IAS'} ${r.dominant_pollutant ?? ''}`.trim());
+    const r = renglon((k, t) => D[id]?.[t]?.[k] ?? null, h), sinIas = r.ias_numeric_value === null, hayAlgo = VALORES.some(c => r[c] !== null), antes = existe.get(id + '|' + h);
+    if (sinIas) Object.assign(r, vacio);
+    if (h === cierre - 1 && hayAlgo) informe.ultima.push(`${id} ${r.ias_numeric_value ?? 'sin IAS'} ${sinIas ? '' : r.dominant_pollutant}`.trim());
     if (!antes) { if (hayAlgo) { altas.push([id, h, r]); muestra(id, h, null, r); } continue; }
-    // Sin dato para el índice: vacío si la columna lo admite.
-    const campos = Object.entries(r).filter(([c, v]) => v !== null || admite.has(c));
+    const campos = Object.entries(r).filter(([c, v]) => v !== undefined && (v !== null || admite.has(c)));
     if (campos.every(([c, v]) => igual(antes[c], v))) informe.iguales++;
     else { cambios.push([antes.id, Object.fromEntries(campos)]); muestra(id, h, antes, r); }
   }
@@ -116,7 +124,7 @@ export async function corre({ connection, baja, documento, horas = 24, ahora = D
   try {
     const C = [...VALORES, ...DEL_IAS];
     for (const [id, h, r] of altas) {
-      const c = C.filter(x => r[x] !== null), l = aLocal(h);
+      const c = C.filter(x => (r[x] ?? null) !== null), l = aLocal(h);
       await connection.query(`INSERT INTO air_quality_index (station_id, reading_date, reading_hour, ${c.join(', ')}) VALUES (?)`, [[id, l.fecha, l.hora, ...c.map(x => r[x])]]);
     }
     for (const [id, campos] of cambios) await connection.query('UPDATE air_quality_index SET ?, last_updated = CURRENT_TIMESTAMP WHERE id = ?', [campos, id]);

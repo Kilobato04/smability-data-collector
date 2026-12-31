@@ -11,13 +11,13 @@ const pagina = (p, hasta, de) => {
   return t + '</table>';
 };
 // Base en memoria que entiende solo las consultas de la carga.
-const base = aqi => { const S = { lecturas: [], aqi: aqi.map((r, i) => ({ id: i + 1, ...r })) }; return Object.assign(S, {
+const base = (aqi, tipo) => { const S = { lecturas: [], aqi: aqi.map((r, i) => ({ id: i + 1, ...r })) }; return Object.assign(S, {
   async beginTransaction() {}, async commit() {}, async rollback() {},
   async query(q, v) {
     if (/FROM stations/.test(q)) return [[{ station_id: 'BJU' }, { station_id: 'SMAA_004' }]];
     if (/INTO readings/.test(q)) { S.lecturas.push(...v[0]); return [{}]; }
     if (/FROM readings/.test(q)) return [[]];
-    if (/INFORMATION_SCHEMA/.test(q)) return [['ias_numeric_value', 'category', 'dominant_pollutant', 'dominant_value', 'risk_level', 'color_name', 'pm10_value', 'pm25_value', 'o3_value', 'no2_value', 'so2_value', 'co_value'].map(c => ({ c, n: 'YES' }))];
+    if (/INFORMATION_SCHEMA/.test(q)) return [['ias_numeric_value', 'category', 'dominant_pollutant', 'dominant_value', 'risk_level', 'color_name', 'pm10_value', 'pm25_value', 'o3_value', 'no2_value', 'so2_value', 'co_value'].map(c => ({ c, n: tipo && c !== 'ias_numeric_value' && !/_value$/.test(c) || tipo && c === 'dominant_value' ? 'NO' : 'YES', tipo: c === 'dominant_value' ? 'decimal(10,3)' : tipo || 'varchar(50)', d: null }))];
     if (/FROM air_quality_index WHERE reading/.test(q)) return [S.aqi.filter(r => r.fecha >= v[0]).map(r => ({ ...r }))];
     if (/INTO air_quality_index/.test(q)) { const c = /hour, (.*?)\) VALUES/.exec(q)[1].split(', '), [id, fecha, hora, ...x] = v[0]; S.aqi.push({ id: S.aqi.length + 100, station_id: id, fecha, hora, ...Object.fromEntries(c.map((k, i) => [k, x[i]])) }); return [{}]; }
     if (/^UPDATE air/.test(q)) { Object.assign(S.aqi.find(r => r.id === v[1]), v[0]); return [{}]; }
@@ -72,6 +72,14 @@ test('una lectura negativa no detiene la carga ni cuenta, y sin PM ni ozono no h
   for (const k of ['o3', 'no2', 'so2', 'pm10', 'pm25']) assert.doesNotThrow(() => renglon((x, h) => x === k ? 0 : null, 500000));
   const solo = renglon(k => k === 'co' ? 1200 : k === 'no2' ? 30 : null, 500000);
   assert.deepStrictEqual([solo.ias_numeric_value, solo.category, solo.co_value, solo.no2_value], [null, null, 1.2, 30]);
+});
+
+test('si la tabla no admite vacíos, una hora sin IAS dice «Sin datos» y no conserva el «Buena» anterior', async () => {
+  const ahora = Date.parse('2026-12-31T18:03:00Z'), cierre = Math.floor(ahora / 3600000), vieja = { station_id: 'BJU', fecha: '2026-12-31', hora: 11, co_value: .8, ias_numeric_value: 0, category: 'Buena', risk_level: 'Bajo', color_name: 'Verde', dominant_pollutant: 'co', dominant_value: .8 };
+  const S = base([vieja], 'varchar(50)'), op = { connection: S, documento, ahora, baja: async u => pagina(/parametro=(\w+)/.exec(u)[1], cierre, p => p === 'co' ? '0.8' : 'nr') };
+  await corre(op);
+  for (const h of [10, 11]) { const r = fila(S, '2026-12-31', h); assert.deepStrictEqual([r.ias_numeric_value ?? null, r.dominant_pollutant, r.dominant_value, r.category, r.risk_level, r.color_name, r.co_value], [null, 'unknown', 0, 'Sin datos', 'Sin datos', 'Gris', .8]); }
+  const i = await corre(op); assert.deepStrictEqual([i.nuevas, i.cambiadas], [0, 0]);
 });
 
 test('IAS con los cortes de la norma: BJU del 31-dic a las 11:00 no es Mala', () => {
