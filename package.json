@@ -4,10 +4,13 @@
   "description": "Lambda que guarda la red SMAA en la base de la API de aire",
   "main": "smability-lambda.js",
   "scripts": {
-    "test": "node --test pruebas/*.test.js"
+    "test": "node --test pruebas/*.test.js pruebas/*.test.mjs"
   },
   "dependencies": {
     "axios": "^1.0.0",
     "mysql2": "^3.0.0"
+  },
+  "devDependencies": {
+    "jsdom": "^24.1.3"
   }
 }

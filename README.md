@@ -31,3 +31,12 @@ Función AWS Lambda que cada hora lee la red de equipos SMAA y la guarda en la b
 cd smability-data-collector
 git pull origin main
 ./deploy.sh
+
+## Las otras dos Lambda
+
+`lambdas/` corrige las dos funciones que comparten la base con este colector. Usan la misma norma (`norma/`), así que el IAS se calcula de una sola forma.
+
+- `carga-simat/` es `AirQualityTimeBracketCollector`, que baja la red oficial. Escribe con fecha y hora de CDMX, repasa las últimas 24 horas en cada corrida y no toca los SMAA. Con `{ "horas": 168 }` rehace una semana.
+- `api-aire/` corrige `air-quality-api-cmdx` para que entregue el IAS de la base sin recalcularlo.
+
+`bash lambdas/publica.sh carga` y `bash lambdas/publica.sh api` ensayan sin escribir. Con `--publica` actualizan la función y guardan antes un respaldo en `~/respaldo-lambdas`. La conexión a la base se toma de la función que ya está en AWS.
