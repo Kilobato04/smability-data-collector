@@ -152,13 +152,6 @@ async function leeOficiales(connection, cierre) {
 const enBase = (k, v) => v === null ? null : k === 'co' ? v / 1000 : v;
 const CIUDAD = 'Mexico City';
 
-// Copia el ozono de la hora de weighted_readings a air_quality_index en las estaciones oficiales. Lo hacía el código anterior y no se ve
-// desde aquí si la función del SIMAT ya lo escribe; se puede quitar cuando se revise esa función.
-const ozonoOficial = (connection, cierre) => { const { fecha, hora } = aLocal(cierre); return connection.execute(`
-  UPDATE air_quality_index a JOIN weighted_readings w ON w.station_id = a.station_id AND w.reading_date = a.reading_date AND w.reading_hour = a.reading_hour
-  SET a.o3_value = w.hourly_value
-  WHERE w.parameter_id = 'o3' AND w.hourly_value IS NOT NULL AND a.station_id NOT LIKE 'SMAA%' AND a.reading_date = ? AND a.reading_hour = ?`, [fecha, hora]); };
-
 // Un equipo nuevo se da de alta aquí, con los mismos datos que tienen 004 y 007 en `stations`.
 async function guarda(connection, e, estacion, r) {
   await connection.beginTransaction();
@@ -229,7 +222,6 @@ async function sincroniza(connection, { pide, ahora = Date.now(), simular = fals
   const base = Object.fromEntries(filas.map(f => [f.station_id, f])), informe = { cierre: aLocal(cierre), simular, oficiales: oficiales.length, equipos: {} };
   const { falta, alta } = await revisaBase(connection); informe.base = falta; if (alta.length) informe.altaIncompleta = alta;
   if (informe.base.length && !simular) { console.error('La base no tiene lo necesario; no se guarda nada:', informe.base.join('; ')); throw new Error('Base sin preparar: ' + informe.base.join('; ')); }
-  if (!simular) await ozonoOficial(connection, cierre).catch(error => console.error('No se copió el ozono oficial', error));
   for (const e of equipos) {
     const est = base[e.id], apagado = est && est.active !== null && Number(est.active) === 0;
     const razon = e.error ? 'error de la API: ' + e.error : apagado ? 'apagado en la tabla stations' : motivoEquipo({

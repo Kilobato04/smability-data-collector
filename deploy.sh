@@ -13,7 +13,7 @@ npm install --production
 
 echo "3️⃣ Empaquetando en function.zip..."
 rm -f function.zip
-zip -r function.zip . -x "pruebas/*" -x "*.git*" -x "deploy.sh" -x "README.md" -x ".gitignore"
+zip -r function.zip . -x "pruebas/*" -x "lambdas/*" -x "*.git*" -x "deploy.sh" -x "README.md" -x ".gitignore"
 
 echo "4️⃣ Actualizando función en AWS Lambda..."
 aws lambda update-function-code \
